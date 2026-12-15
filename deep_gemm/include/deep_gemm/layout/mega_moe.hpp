@@ -56,6 +56,7 @@ struct Config {
     // Routed dispatch activations (Linear1 A) are packed FP4 E2M1 instead of FP8 E4M3.
     // Keep it after the seven geometry fields, which hosts initialize by position.
     bool is_fp4_act = false;
+    bool use_mix = false;
 
     const uint32_t shared_intermediate_hidden = num_shared_experts * intermediate_hidden;
     const uint32_t num_input_sf_pairs = hidden / MX_SF_DIVISOR;
@@ -82,6 +83,12 @@ struct Config {
     constexpr __aicore__ uint32_t get_num_linear1_n_blocks() const { return intermediate_hidden / (BLOCK_N / 2); }
     constexpr __aicore__ uint32_t get_num_linear2_n_blocks() const { return hidden / BLOCK_N; }
     constexpr __aicore__ uint32_t get_num_shared_linear1_n_blocks() const { return shared_intermediate_hidden / (BLOCK_N / 2); }
+
+    // Each routed M-block occupies one Linear1 wave and 3/4 of a Linear2 wave.
+    constexpr __aicore__ bool supports_mix(bool low_latency) const {
+        return is_fp4_act and not low_latency and num_shared_experts == 0 and
+               get_num_linear1_n_blocks() == kNumAICores and get_num_linear2_n_blocks() == 3 * kNumAICores / 4;
+    }
 
     // Reserve for the larger of normal (BLOCK_M) and low-latency (BLOCK_M / 2, T <= kNumFastSrcSlotsPerExpert)
     constexpr __aicore__ uint64_t get_num_max_m_blocks() const {

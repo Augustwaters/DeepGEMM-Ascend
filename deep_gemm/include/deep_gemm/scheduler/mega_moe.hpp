@@ -1,7 +1,11 @@
 #pragma once
 
-#include <deep_gemm/ascend.hpp>
 #include <deep_gemm/layout/mega_moe.hpp>
+#ifdef DG_DEVICE_CODE
+#include <deep_gemm/ascend.hpp>
+#else
+#include <algorithm>
+#endif
 
 namespace deep_gemm::mega_moe::sched {
 
@@ -12,6 +16,7 @@ struct LinearTaskState {
     uint32_t task_base[static_cast<uint32_t>(BlockPhase::kDone) - 1]{};  // BlockPhase order: routed Linear1/2, then shared Linear1/2
 };
 
+#ifdef DG_DEVICE_CODE
 // Map logical M-blocks to nonempty local experts
 template <const auto& kWorkspace, bool kLowLatency>
 struct ExpertCursor {
@@ -50,6 +55,11 @@ struct ExpertCursor {
         return min(aligned_valid_m, num_expert_tokens - m_begin);
     }
 };
+#else
+// Replay the same scheduler on the host without device intrinsics.
+using layout::ceil_div;
+using std::min;
+#endif
 
 // Replay the same routed task order on AIC and AIVs
 // Set block_phase to kNone when routed metadata is pending, or kDone when all tasks are exhausted
@@ -90,7 +100,15 @@ __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t
             if (not is_linear1 and l1_base < num_l1_tasks) {
                 const uint32_t required_linear1_task_end = ceil_div(min(l2_base + kNumAICoresPerDomain, num_l2_tasks),
                     num_local_n_blocks[1]) * num_local_n_blocks[0];
-                is_linear1 = l1_base < required_linear1_task_end + (kLowLatency ? 2 * num_local_n_blocks[0] : kNumAICoresPerDomain);
+                uint32_t lookahead = kLowLatency ? 2 * num_local_n_blocks[0] : kNumAICoresPerDomain;
+                // The receiving rank's work determines the schedule, even with zero source tokens.
+                if constexpr (kConfig.use_mix and kConfig.supports_mix(kLowLatency)) {
+                    // Keep the first Linear2 wave intact. Only the trailing quarter prepares one extra M-block.
+                    constexpr uint32_t kMixCores = kNumAICoresPerDomain / 4;
+                    if (l2_base != 0 and local_core_idx >= kNumAICoresPerDomain - kMixCores)
+                        lookahead += num_local_n_blocks[0];
+                }
+                is_linear1 = l1_base < required_linear1_task_end + lookahead;
             }
             phase = is_linear1 ? BlockPhase::kLinear1 : BlockPhase::kLinear2;
         }

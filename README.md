@@ -99,6 +99,30 @@ Each `DG_JIT_*` variable falls back to the corresponding global `DJ_JIT_*` varia
     - `DG_JIT_LAUNCH_TIMEOUT`: integer, Ascend kernel launch timeout in seconds; `300` by default, `0` disables it
     - `ASCEND_LAUNCH_BLOCKING`: synchronize the device after every launch, turning asynchronous launch errors into in-line failures
 
+#### Experimental MegaMoE MIX schedule
+
+Rebuild the extension and set `DG_MEGA_MOE_MIX=1` on every rank to opt in.
+Set it to `0` or leave it unset for the original schedule. For W4A4, specify
+`mma_type='fp4xfp4'` on both the symmetric buffer and weight transform.
+Routed Linear1 uses native FP4 × FP4 and Linear2 uses FP8 × FP4.
+
+MIX applies to streaming mode (`low_latency=False`) with hidden size 6144,
+intermediate size 4096, no shared experts and debug mode 0. It works with
+or without the optional timer. Other configurations keep the baseline order.
+After the first Linear2 wave, the last four cores in each 16-core domain
+issue their portion of one more Linear1 M-block when work remains. Each
+rank uses its actual routed work, independent of the expert parallelism
+(EP) degree and source token count.
+
+Replay task order on a CPU with the commands below. Check correctness on
+the target devices and measure performance separately for each EP with
+`timer=None`.
+
+```bash
+c++ -std=c++20 -I deep_gemm/include tests/test_mega_moe_scheduler.cpp -o test_mega_moe_scheduler
+./test_mega_moe_scheduler
+```
+
 ## Performance
 
 Measured on Ascend 950DT (CANN 9.20) using `bench_msprof` with cold L2. Shapes and cases follow the DeepGEMM test suite and cover inference and training workloads of the DeepSeek model series; see `tests/` for reproduction.

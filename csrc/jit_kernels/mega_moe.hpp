@@ -57,13 +57,16 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
         debug_l1_num_rows = static_cast<uint32_t>(args.debug_l1_output->size(0));
     }
 
+    // Compile distinct schedules for both timed and untimed runs. Leave debug probes unchanged.
+    const bool use_mix = debug_mode == 0 and config.supports_mix(is_low_latency) and
+                         deep_jit::get_env<bool>("DG_MEGA_MOE_MIX");
     // kIsFp4Act comes from the registered layout: it selects native FP4 x FP4 for routed Linear1
     const auto code = std::format(R"(
 #include <deep_gemm/mega_moe.hpp>
 
 static void __instantiate() {{
     auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<
-        {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
+        {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
 }}
 
 )",
@@ -72,7 +75,7 @@ static void __instantiate() {{
         is_low_latency, workspace.num_max_progress_blocks,
         args.y.scalar_type() == torch::kFloat32 ? "float" : "bfloat16_t",
         args.rms_weight != nullptr,
-        config.is_fp4_act, debug_stop_after_dispatch, debug_dump_gmm1, args.timer != nullptr);
+        config.is_fp4_act, debug_stop_after_dispatch, debug_dump_gmm1, args.timer != nullptr, use_mix);
     if (runtime->get_dry_run()) {
         jit->compile_without_load("mega_moe", code);
         return;
