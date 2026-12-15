@@ -24,6 +24,7 @@ class Runtime {
     int arch = 0;
     bool dry_run = false;
     bool deterministic_algorithms = false;
+    int mega_moe_debug_mode = 0;
 
 public:
     int get_npu_arch() const {
@@ -58,6 +59,17 @@ public:
 
     bool get_deterministic_algorithms() const {
         return deterministic_algorithms;
+    }
+
+    // MegaMoE staged-verification switches, off by default: 1 stops after dispatch, 2 dumps the Linear1 output.
+    // Either value selects a separate JIT specialization; 0 keeps the production kernel.
+    void set_mega_moe_debug_mode(const int value) {
+        DJ_HOST_ASSERT(value == 0 or value == 1 or value == 2);
+        mega_moe_debug_mode = value;
+    }
+
+    int get_mega_moe_debug_mode() const {
+        return mega_moe_debug_mode;
     }
 
     static constexpr int kMkAlignment = 256;

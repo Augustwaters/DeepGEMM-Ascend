@@ -29,7 +29,10 @@ class SymmBuffer:
                  mma_type: str = 'fp8xfp4',
                  activation: str = 'swiglu',
                  base: 'SymmBuffer | None' = None):
-        assert mma_type == 'fp8xfp4', 'Ascend MegaMoE currently supports only fp8xfp4'
+        # `fp4xfp4` (A4W4) packs dispatch activations as FP4 and runs native FP4 x FP4 for routed Linear1.
+        # Shared experts stay FP8 x FP8: under `fp4xfp4` their Linear1 reads `shared_l1_acts`, an FP8 copy of
+        # the tokens the caller must fill (E4M3 with UE8M0 scales per 32), instead of `x`.
+        assert mma_type in ('fp8xfp4', 'fp4xfp4'), f'Unsupported mma_type: `{mma_type}`'
         assert activation == 'swiglu', 'Ascend MegaMoE currently supports only swiglu'
         self.group = group
         self.num_experts = num_experts
@@ -85,10 +88,11 @@ class SymmBuffer:
         return self.buffer.nbytes
 
 
-def _transform_weight_nz(t: torch.Tensor) -> torch.Tensor:
+def _transform_weight_nz(t: torch.Tensor, num_packed_cols: int | None = None) -> torch.Tensor:
     # FP4 uses 16 packed bytes per K32 group; FP8 uses 32
+    if num_packed_cols is None:
+        num_packed_cols = 16 if t.dtype == torch.int8 else 32
     shape = t.shape
-    num_packed_cols = 16 if t.dtype == torch.int8 else 32
     blocks = t.view(torch.uint8).reshape(
         *shape[:-2], shape[-2], shape[-1] // num_packed_cols, num_packed_cols)
     return blocks.transpose(-3, -2).contiguous().view(shape).view(t.dtype)
@@ -133,10 +137,18 @@ def _scale_fp4_weight_sf(sf: torch.Tensor) -> torch.Tensor:
 def transform_weights_for_mega_moe(
     l1_weights: tuple[torch.Tensor, torch.Tensor],
     l2_weights: tuple[torch.Tensor, torch.Tensor],
-    activation: str = 'swiglu'
+    activation: str = 'swiglu',
+    mma_type: str = 'fp8xfp4'
 ) -> tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
-    """Transform routed FP4 or shared FP8 (weight, scale) pairs"""
+    """Transform routed FP4 or shared FP8 (weight, scale) pairs.
+
+    `mma_type` only affects routed FP4 Linear1 weights. Under `fp4xfp4` (A4W4) the AIC copies them to L1B
+    as native FP4, so the NZ fractal is 32 packed bytes (64 elements) and the scales keep their exponents.
+    Linear2 weights always go through the FP4-to-FP8 expansion on AIV0, which needs 16-byte groups and a +6
+    exponent bias. Shared FP8 weights ignore `mma_type`.
+    """
     assert activation == 'swiglu', f'Only `swiglu` activation is supported, got `{activation}`'
+    assert mma_type in ('fp8xfp4', 'fp4xfp4'), f'Unsupported mma_type: `{mma_type}`'
     assert isinstance(l1_weights, tuple) and isinstance(l2_weights, tuple), 'Ascend MegaMoE requires FP4/FP8 weight-scale pairs'
     assert len(l1_weights) == len(l2_weights) == 2
     l1_w, l1_sf = l1_weights
@@ -152,9 +164,12 @@ def transform_weights_for_mega_moe(
     l1_sf = _interleave_weights(l1_sf).transpose(-1, -2).contiguous()
     l2_w = _reshape_weights(l2_w)
     l2_sf = _reshape_weights(l2_sf).transpose(-1, -2).contiguous()
-    l1_w, l2_w = _transform_weight_nz(l1_w), _transform_weight_nz(l2_w)
+    is_native_fp4_l1 = mma_type == 'fp4xfp4' and l1_w.dtype == torch.int8
+    l1_w = _transform_weight_nz(l1_w, num_packed_cols=32 if is_native_fp4_l1 else None)
+    l2_w = _transform_weight_nz(l2_w)
     if l1_w.dtype == torch.int8:
-        l1_sf = _scale_fp4_weight_sf(l1_sf)
+        if not is_native_fp4_l1:
+            l1_sf = _scale_fp4_weight_sf(l1_sf)
         l2_sf = _scale_fp4_weight_sf(l2_sf)
     return (l1_w, l1_sf), (l2_w, l2_sf)
 
@@ -172,13 +187,28 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
                      fast_math: bool = True,
                      rms_weight: torch.Tensor | None = None,
                      *, rms_eps: float | None = None,
-                     low_latency: bool | None = None) -> None:
+                     low_latency: bool | None = None,
+                     mma_type: str | None = None,
+                     debug_l1_output: torch.Tensor | None = None,
+                     timer: torch.Tensor | None = None) -> None:
     """Combine into BF16/FP32 y, optionally applying FP32 RMSNorm with matching rms_weight.
 
     If `low_latency` is specified, all ranks in the group must pass the same value;
     `low_latency=True` requires `y.size(0) <= 4096` with unique experts per token.
+
+    The MMA type follows `sym_buffer.mma_type` (`fp8xfp4`, or `fp4xfp4` for A4W4); pass `mma_type`
+    only to assert it explicitly. `debug_l1_output` is a debug-only BF16 `[rows, 2 * intermediate_hidden]`
+    tensor that receives the routed Linear1 output before SwiGLU; it requires
+    `_C.set_mega_moe_debug_mode(2)` and is ignored otherwise.
+
+    Pass `timer` to record a CANN-layout-compatible pipeline trace: a contiguous int64 tensor of
+    `deep_gemm.mega.timer.TIMER_REGION_SLOTS` elements on the output device, kept alive until the
+    stream completes. `None` (the default) selects the no-timer kernel specialization.
     """
     assert sym_buffer.buffer is not None and sym_buffer.handle is not None
+    if mma_type is not None:
+        assert mma_type == sym_buffer.mma_type, \
+            f'mma_type `{mma_type}` differs from the symmetric buffer `{sym_buffer.mma_type}`'
     _C.fp8_fp4_mega_moe(
         y,
         l1_weights, l2_weights,
@@ -192,5 +222,10 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
         recipe,
         activation, activation_clamp,
         fast_math,
-        rms_weight, rms_eps, low_latency
+        rms_weight, rms_eps, low_latency,
+        sym_buffer.mma_type, debug_l1_output, timer
     )
+
+
+# A4W4 alias of `fp8_fp4_mega_moe`: the MMA type is taken from `sym_buffer.mma_type`
+fp4_fp4_mega_moe = fp8_fp4_mega_moe

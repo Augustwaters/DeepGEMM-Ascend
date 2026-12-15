@@ -2,13 +2,25 @@
 
 #include <pybind11/pybind11.h>
 #include <torch/torch.h>
+
+#include <type_traits>
 #include <acl/acl.h>
 #include <aclnn/acl_meta.h>
 #include <aclnnop/aclnn_quant_matmul_v5.h>
 #include <aclnnop/aclnn_matmul.h>
 #include <aclnnop/aclnn_batch_matmul.h>
 #include <aclnnop/aclnn_addmm.h>
-#include <aclnnop/aclnn_gemm_syrk.h>
+// [a4w4] CANN 9.2.x lacks <aclnnop/aclnn_gemm_syrk.h>. Only batched_syrk/symm use it;
+// MegaMoE does not. Compile those bindings out when the header is unavailable.
+#if defined(__has_include)
+#  if __has_include(<aclnnop/aclnn_gemm_syrk.h>)
+#    include <aclnnop/aclnn_gemm_syrk.h>
+#    define DG_HAS_ACLNN_GEMM_SYRK 1
+#  endif
+#endif
+#ifndef DG_HAS_ACLNN_GEMM_SYRK
+#  define DG_HAS_ACLNN_GEMM_SYRK 0
+#endif
 
 #include <deep_jit/backend/ascend/driver.hpp>
 #include <deep_jit/utils/exception.hpp>
@@ -261,6 +273,41 @@ inline constexpr auto aclnn_bf16_gemm_nn = aclnn_bf16_gemm<false, true>;
 inline constexpr auto aclnn_bf16_gemm_tn = aclnn_bf16_gemm<true, true>;
 inline constexpr auto aclnn_bf16_gemm_tt = aclnn_bf16_gemm<true, false>;
 
+#if DG_HAS_ACLNN_GEMM_SYRK
+// CANN 9.3.0.P257 inserted cubeMathType before workspaceSize. Keep both ABIs source-compatible:
+// the old signature (9.2.1) has eight parameters after the tensors/scalars; the new one has nine.
+namespace gemm_syrk_detail {
+using ws_fn_t = decltype(&aclnnGemmSyrkGetWorkspaceSize);
+constexpr bool kHasCubeMathType = std::is_invocable_r_v<
+    aclnnStatus, ws_fn_t,
+    const aclTensor*, aclTensor*, const aclScalar*, const aclScalar*,
+    bool, const char*, int8_t, uint64_t*, aclOpExecutor**>;
+
+template <auto Fn, typename... Args>
+__attribute__((always_inline)) inline aclnnStatus invoke_ws(Args... args) {
+    return Fn(args...);
+}
+
+template <bool HasCubeMathType>
+__attribute__((always_inline)) inline aclnnStatus get_workspace_size_impl(
+    const aclTensor* a, aclTensor* c, const aclScalar* alpha, const aclScalar* beta,
+    bool transpose_x, const char* fill_mode, uint64_t* ws_size, aclOpExecutor** executor) {
+    if constexpr (HasCubeMathType)
+        return invoke_ws<aclnnGemmSyrkGetWorkspaceSize>(a, c, alpha, beta, transpose_x, fill_mode,
+                                                        int8_t{0}, ws_size, executor);
+    else
+        return invoke_ws<aclnnGemmSyrkGetWorkspaceSize>(a, c, alpha, beta, transpose_x, fill_mode,
+                                                        ws_size, executor);
+}
+
+__attribute__((always_inline)) inline aclnnStatus get_workspace_size(
+    const aclTensor* a, aclTensor* c, const aclScalar* alpha, const aclScalar* beta,
+    bool transpose_x, const char* fill_mode, uint64_t* ws_size, aclOpExecutor** executor) {
+    return get_workspace_size_impl<kHasCubeMathType>(a, c, alpha, beta, transpose_x, fill_mode,
+                                                     ws_size, executor);
+}
+}  // namespace gemm_syrk_detail
+
 // D = A @ A.mT for BF16 A and D, with either 2D or batched 3D tensors.
 static void batched_syrk(const torch::Tensor& a, const torch::Tensor& d) {
     DJ_HOST_ASSERT(a.dim() == 2 or a.dim() == 3);
@@ -287,7 +334,7 @@ static void batched_syrk(const torch::Tensor& a, const torch::Tensor& d) {
 
     uint64_t ws_size = 0;
     aclOpExecutor* executor = nullptr;
-    DJ_ACL_CHECK(aclnnGemmSyrkGetWorkspaceSize(
+    DJ_ACL_CHECK(gemm_syrk_detail::get_workspace_size(
         t_a, t_d, nullptr, zero, false, "full", &ws_size, &executor
     ));
 
@@ -331,6 +378,7 @@ static void batched_symm(const torch::Tensor& a, const torch::Tensor& b, const t
     }
     DJ_ACL_CHECK(aclnnBatchMatMul(ws_ptr, ws_size, executor, get_current_npu_stream()));
 }
+#endif  // DG_HAS_ACLNN_GEMM_SYRK
 
 static void register_apis(pybind11::module_& m) {
 
@@ -359,8 +407,10 @@ static void register_apis(pybind11::module_& m) {
     m.def("aclnn_bf16_gemm_nn", aclnn_bf16_gemm_nn, py::arg("a"), py::arg("b"), py::arg("d"), py::arg("c") = std::nullopt);
     m.def("aclnn_bf16_gemm_tn", aclnn_bf16_gemm_tn, py::arg("a"), py::arg("b"), py::arg("d"), py::arg("c") = std::nullopt);
     m.def("aclnn_bf16_gemm_tt", aclnn_bf16_gemm_tt, py::arg("a"), py::arg("b"), py::arg("d"), py::arg("c") = std::nullopt);
+#if DG_HAS_ACLNN_GEMM_SYRK
     m.def("batched_syrk", batched_syrk, py::arg("a"), py::arg("d"));
     m.def("batched_symm", batched_symm, py::arg("a"), py::arg("b"), py::arg("d"));
+#endif
 
     // Upstream cuBLASLt API aliases backed by ACLNN.
     m.attr("cublaslt_gemm_nt") = m.attr("aclnn_bf16_gemm_nt");

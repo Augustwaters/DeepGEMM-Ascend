@@ -1,0 +1,317 @@
+// [moonep] Minimal C++20 <format> shim for hosts whose libstdc++ (GCC 11)
+// lacks the header. Covers exactly the surface deep_gemm / deep-jit / csrc
+// use on the *host* compilation path:
+//   - std::format(fmt, args...) -> std::string
+//   - std::format_to(out_it, fmt, args...)
+//   - std::formatter<T, CharT> protocol: parse/format, format_parse_context,
+//     format_context (string + back_insert_iterator out())
+//   - specs observed: {} {:08x} {:016x} {:.2f} {:#x}; {{ }} escapes
+//   - custom specializations deriving formatter<string_view> (gemm_config,
+//     the generic enum formatter in csrc/utils/format.hpp) keep working
+// Device-side (Bisheng JIT) headers never include <format>.
+// Rendering delegates to snprintf; float "{}" uses %g (debug quality,
+// shortest-round-trip is not implemented).
+#pragma once
+
+#include <cstdio>
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include <string_view>
+#include <iterator>
+#include <type_traits>
+#include <stdexcept>
+
+namespace std {
+
+struct format_error : runtime_error {
+    explicit format_error(const string& what_arg) : runtime_error(what_arg) {}
+    explicit format_error(const char* what_arg) : runtime_error(what_arg) {}
+};
+
+// Primary: 3rd parameter exists only so partial specializations can SFINAE.
+// Users see std::formatter<T> / std::formatter<T, char> as usual.
+template <class T, class CharT = char, class Enable = void>
+struct formatter {
+    static_assert(sizeof(T) == 0, "dg <format> shim: no formatter for this type");
+};
+
+struct format_parse_context {
+    const char* cur_;
+    const char* end_;
+    const char* begin() const { return cur_; }
+    const char* end() const { return end_; }
+    void advance_to(const char* p) { cur_ = p; }
+};
+
+struct format_context {
+    string* out_;
+    back_insert_iterator<string> out() { return back_insert_iterator(*out_); }
+};
+
+namespace dg_fmt_shim {
+using format_parse_context = std::format_parse_context;
+using format_context = std::format_context;
+
+inline bool _spec_ok(const char* spec, bool is_float) {
+    for (const char* p = spec; *p; ++p) {
+        char c = *p;
+        bool ok = (c >= '0' && c <= '9') || c == '.' || c == '#' || c == '+' ||
+                  c == '-' || c == ' ';
+        if (!is_float) ok = ok || c == 'x' || c == 'X' || c == 'o' || c == 'd' || c == 'u';
+        else ok = ok || c == 'e' || c == 'f' || c == 'g' || c == 'E' || c == 'G';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+inline void render_int(string& out, unsigned long long v, bool neg,
+                       const char* spec) {
+    char buf[48];
+    if (spec[0] == '\0') {
+        if (neg) {
+            int n = snprintf(buf, sizeof(buf), "-%llu", v);
+            out.append(buf, buf + (n > 0 ? n : 0));
+        } else {
+            int n = snprintf(buf, sizeof(buf), "%llu", v);
+            out.append(buf, buf + (n > 0 ? n : 0));
+        }
+        return;
+    }
+    if (!_spec_ok(spec, false)) throw format_error(string("unsupported int spec: ") + spec);
+    // Insert the "ll" length modifier before a trailing conversion char,
+    // or append "lld" when the spec carries none (flags/width only).
+    char fmt[48];
+    size_t n = strlen(spec);
+    const char* conv = strpbrk(spec, "xXodu");
+    if (n >= sizeof(fmt) - 6) throw format_error("int spec too long");
+    if (conv != nullptr && strpbrk(conv + 1, "xXodu") == nullptr) {
+        size_t head = static_cast<size_t>(conv - spec);
+        memcpy(fmt, spec, head);
+        memcpy(fmt + head, "ll", 2);
+        memcpy(fmt + head + 2, conv, n - head + 1);
+    } else {
+        memcpy(fmt, spec, n);
+        memcpy(fmt + n, "lld", 4);
+    }
+    char full[56];
+    full[0] = '%';
+    memcpy(full + 1, fmt, strlen(fmt) + 1);
+    if (neg) out.push_back('-');
+    int m = snprintf(buf, sizeof(buf), full, v);
+    out.append(buf, buf + (m > 0 ? m : 0));
+}
+
+inline void render_float(string& out, double v, const char* spec) {
+    char buf[64];
+    if (spec[0] == '\0') {
+        int n = snprintf(buf, sizeof(buf), "%g", v);
+        out.append(buf, buf + (n > 0 ? n : 0));
+        return;
+    }
+    if (!_spec_ok(spec, true)) throw format_error(string("unsupported float spec: ") + spec);
+    char full[48];
+    full[0] = '%';
+    strncpy(full + 1, spec, sizeof(full) - 2);
+    full[sizeof(full) - 1] = '\0';
+    int n = snprintf(buf, sizeof(buf), full, v);
+    out.append(buf, buf + (n > 0 ? n : 0));
+}
+
+struct _spec_holder {
+    string spec;
+    const char* parse_from(format_parse_context& ctx) {
+        const char* p = ctx.begin();
+        const char* b = p;
+        if (b != ctx.end() && *b == ':') ++b;
+        while (p != ctx.end() && *p != '}') ++p;
+        spec.assign(b, p);
+        return p;
+    }
+};
+
+}  // namespace dg_fmt_shim
+
+// Integral (excluding char and bool).
+template <class T, class CharT>
+struct formatter<T, CharT,
+                 enable_if_t<is_integral_v<T> && !is_same_v<remove_cv_t<T>, char> &&
+                             !is_same_v<remove_cv_t<T>, bool>>> : dg_fmt_shim::_spec_holder {
+    using dg_fmt_shim::_spec_holder::parse_from;
+    auto parse(dg_fmt_shim::format_parse_context& ctx) { return this->parse_from(ctx); }
+    auto format(T v, dg_fmt_shim::format_context& ctx) const {
+        if constexpr (is_signed_v<T>) {
+            long long sv = static_cast<long long>(v);
+            unsigned long long mag = sv < 0 ? 0ULL - static_cast<unsigned long long>(sv)
+                                            : static_cast<unsigned long long>(sv);
+            dg_fmt_shim::render_int(*ctx.out_, mag, sv < 0, this->spec.c_str());
+        } else {
+            dg_fmt_shim::render_int(*ctx.out_, static_cast<unsigned long long>(v),
+                                    false, this->spec.c_str());
+        }
+        return ctx.out();
+    }
+};
+
+template <class T, class CharT>
+struct formatter<T, CharT, enable_if_t<is_same_v<remove_cv_t<T>, bool>>> : dg_fmt_shim::_spec_holder {
+    auto parse(dg_fmt_shim::format_parse_context& ctx) { return this->parse_from(ctx); }
+    auto format(bool v, dg_fmt_shim::format_context& ctx) const {
+        if (this->spec.empty()) *ctx.out_ += v ? "true" : "false";
+        else dg_fmt_shim::render_int(*ctx.out_, v ? 1ULL : 0ULL, false, this->spec.c_str());
+        return ctx.out();
+    }
+};
+
+template <class T, class CharT>
+struct formatter<T, CharT, enable_if_t<is_same_v<remove_cv_t<T>, char>>> : dg_fmt_shim::_spec_holder {
+    auto parse(dg_fmt_shim::format_parse_context& ctx) { return this->parse_from(ctx); }
+    auto format(char v, dg_fmt_shim::format_context& ctx) const {
+        if (this->spec.empty()) ctx.out_->push_back(v);
+        else dg_fmt_shim::render_int(*ctx.out_, static_cast<unsigned char>(v), false,
+                                     this->spec.c_str());
+        return ctx.out();
+    }
+};
+
+template <class T, class CharT>
+struct formatter<T, CharT, enable_if_t<is_floating_point_v<T>>> : dg_fmt_shim::_spec_holder {
+    auto parse(dg_fmt_shim::format_parse_context& ctx) { return this->parse_from(ctx); }
+    auto format(T v, dg_fmt_shim::format_context& ctx) const {
+        dg_fmt_shim::render_float(*ctx.out_, static_cast<double>(v), this->spec.c_str());
+        return ctx.out();
+    }
+};
+
+template <class T, class CharT>
+struct formatter<T, CharT, enable_if_t<is_same_v<remove_cv_t<T>, const char*>>>
+    : dg_fmt_shim::_spec_holder {
+    auto parse(dg_fmt_shim::format_parse_context& ctx) { return this->parse_from(ctx); }
+    auto format(const char* v, dg_fmt_shim::format_context& ctx) const {
+        if (!this->spec.empty()) throw format_error("c-string arg with spec unsupported by shim");
+        *ctx.out_ += v ? v : "(null)";
+        return ctx.out();
+    }
+};
+
+template <class T, class CharT>
+struct formatter<T, CharT, enable_if_t<is_same_v<remove_cv_t<T>, char*>>>
+    : formatter<const char*, CharT> {};
+
+template <class T, class CharT>
+struct formatter<T, CharT,
+                 enable_if_t<is_array_v<T> && is_same_v<remove_extent_t<T>, char>>>
+    : formatter<const char*, CharT> {};
+
+template <class T, class CharT>
+struct formatter<T, CharT,
+                 enable_if_t<is_same_v<remove_cv_t<T>, basic_string<char, char_traits<char>, allocator<char>>>>>
+    : dg_fmt_shim::_spec_holder {
+    auto parse(dg_fmt_shim::format_parse_context& ctx) { return this->parse_from(ctx); }
+    auto format(const basic_string<char, char_traits<char>, allocator<char>>& v,
+                dg_fmt_shim::format_context& ctx) const {
+        if (!this->spec.empty()) throw format_error("string arg with spec unsupported by shim");
+        *ctx.out_ += v;
+        return ctx.out();
+    }
+};
+
+template <class T, class CharT>
+struct formatter<T, CharT,
+                 enable_if_t<is_same_v<remove_cv_t<T>, basic_string_view<char, char_traits<char>>>>>
+    : dg_fmt_shim::_spec_holder {
+    auto parse(dg_fmt_shim::format_parse_context& ctx) { return this->parse_from(ctx); }
+    auto format(basic_string_view<char, char_traits<char>> v,
+                dg_fmt_shim::format_context& ctx) const {
+        if (!this->spec.empty()) throw format_error("string_view arg with spec unsupported by shim");
+        ctx.out_->append(v.data(), v.size());
+        return ctx.out();
+    }
+};
+
+// Remaining pointers (non-char pointee): render like std::format's 0x-hex.
+template <class T, class CharT>
+struct formatter<T, CharT,
+                 enable_if_t<is_pointer_v<T> &&
+                             !is_same_v<remove_cv_t<remove_pointer_t<T>>, char>>>
+    : dg_fmt_shim::_spec_holder {
+    auto parse(dg_fmt_shim::format_parse_context& ctx) { return this->parse_from(ctx); }
+    auto format(T v, dg_fmt_shim::format_context& ctx) const {
+        char buf[32];
+        int n = snprintf(buf, sizeof(buf), "%p", static_cast<const void*>(v));
+        ctx.out_->append(buf, buf + (n > 0 ? n : 0));
+        return ctx.out();
+    }
+};
+
+namespace dg_fmt_shim {
+
+inline void run_tail(string& out, string_view fmt, size_t pos) {
+    while (pos < fmt.size()) {
+        char c = fmt[pos];
+        if (c == '}') {
+            if (pos + 1 < fmt.size() && fmt[pos + 1] == '}') { out.push_back('}'); pos += 2; continue; }
+            throw format_error("unmatched '}' in format string");
+        }
+        if (c == '{') {
+            if (pos + 1 < fmt.size() && fmt[pos + 1] == '{') { out.push_back('{'); pos += 2; continue; }
+            throw format_error("format string expects more arguments");
+        }
+        out.push_back(c);
+        ++pos;
+    }
+}
+
+template <class T, class... Rest>
+void run(string& out, string_view fmt, size_t pos, const T& first, const Rest&... rest) {
+    while (pos < fmt.size()) {
+        char c = fmt[pos];
+        if (c == '}') {
+            if (pos + 1 < fmt.size() && fmt[pos + 1] == '}') { out.push_back('}'); pos += 2; continue; }
+            throw format_error("unmatched '}' in format string");
+        }
+        if (c != '{') { out.push_back(c); ++pos; continue; }
+        if (pos + 1 < fmt.size() && fmt[pos + 1] == '{') { out.push_back('{'); pos += 2; continue; }
+        size_t end = fmt.find('}', pos);
+        if (end == string_view::npos) throw format_error("missing '}' in format string");
+        string_view spec = fmt.substr(pos + 1, end - pos - 1);
+        if (!spec.empty() && spec.find(':') == string_view::npos &&
+            spec.find_first_not_of("0123456789") == string_view::npos)
+            throw format_error("manual argument index unsupported by shim");
+        format_parse_context pctx{fmt.data() + pos + 1, fmt.data() + end};
+        formatter<remove_cv_t<remove_reference_t<T>>> f;
+        f.parse(pctx);
+        format_context ctx{&out};
+        f.format(first, ctx);
+        pos = end + 1;
+        if constexpr (sizeof...(Rest) > 0) {
+            run(out, fmt, pos, rest...);
+            return;
+        }
+        run_tail(out, fmt, pos);
+        return;
+    }
+    // Remaining arguments unused: allowed, mirrors std::format.
+}
+
+}  // namespace dg_fmt_shim
+
+template <class... Args>
+string format(string_view fmt, const Args&... args) {
+    string out;
+    if constexpr (sizeof...(Args) > 0) {
+        dg_fmt_shim::run(out, fmt, 0, args...);
+    } else {
+        dg_fmt_shim::run_tail(out, fmt, 0);
+    }
+    return out;
+}
+
+template <class OutIt, class... Args>
+OutIt format_to(OutIt out, string_view fmt, const Args&... args) {
+    string s = format(fmt, args...);
+    for (char c : s) *out++ = c;
+    return out;
+}
+
+}  // namespace std

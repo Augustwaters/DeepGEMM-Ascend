@@ -53,9 +53,15 @@ struct Config {
     uint32_t num_topk;
     uint32_t hidden;
     uint32_t intermediate_hidden;
+    // Routed dispatch activations (Linear1 A) are packed FP4 E2M1 instead of FP8 E4M3.
+    // Keep it after the seven geometry fields, which hosts initialize by position.
+    bool is_fp4_act = false;
 
     const uint32_t shared_intermediate_hidden = num_shared_experts * intermediate_hidden;
     const uint32_t num_input_sf_pairs = hidden / MX_SF_DIVISOR;
+    // Whole bytes per activation row: H for FP8, H / 2 for FP4. SFs stay one UE8M0 pair per 64 K.
+    const uint32_t act_elems_per_byte = is_fp4_act ? 2u : 1u;
+    const uint32_t hidden_act_bytes = hidden / act_elems_per_byte;
 
     // Reserve complete sectors of packed index/weight entries
     const uint32_t num_src_slots_per_expert = aligned(num_max_tokens_per_rank * num_topk, uint32_t{kL2SectorBytes / sizeof(uint64_t)});
@@ -193,6 +199,17 @@ public:
             sf{offset, num_rows * ceil_div(num_cols, MX_SF_DIVISOR), kNumBufferAlignmentBytes} {}
     };
 
+    // Dispatch activations in whole bytes: FP8 E4M3 elements, or two FP4 E2M1 elements per byte.
+    // The SF layout is independent of the activation dtype.
+    struct ActBuffer {
+        Buffer<uint8_t> data;
+        Buffer<int16_t> sf;
+
+        constexpr __aicore__ ActBuffer(uint64_t& offset, uint64_t num_rows, uint32_t num_cols, uint32_t elems_per_byte):
+            data{offset, num_rows * ceil_div(num_cols, elems_per_byte), kNumBufferAlignmentBytes},
+            sf{offset, num_rows * ceil_div(num_cols, MX_SF_DIVISOR), kNumBufferAlignmentBytes} {}
+    };
+
     Config config;
     uint32_t num_max_progress_blocks;
 
@@ -225,27 +242,28 @@ public:
     Buffer<uint32_t> expert_token_topk_idx{next_offset, config.num_src_indices, kNumBufferAlignmentBytes};
 
     struct {
-        FP8Buffer acts;
+        ActBuffer acts;
         Buffer<int64_t> topk_idx;
         Buffer<float> topk_weights;
     } input{
-        .acts = {next_offset, config.num_max_tokens_per_rank, config.hidden},
+        .acts = {next_offset, config.num_max_tokens_per_rank, config.hidden, config.act_elems_per_byte},
         .topk_idx = {next_offset, static_cast<uint64_t>(config.num_max_tokens_per_rank) * config.num_topk, kNumBufferAlignmentBytes},
         .topk_weights = {next_offset, static_cast<uint64_t>(config.num_max_tokens_per_rank) * config.num_topk, kNumBufferAlignmentBytes},
     };
 
     struct {
-        FP8Buffer l1_acts;
+        ActBuffer l1_acts;
 
         // Metadata uses logical rows and never wraps
         Buffer<float> topk_weights;
         Buffer<uint32_t> src_metadata;
 
-        // Input SF is token-major; quantized Linear2 SF is K-major within each M-block
+        // Input SF is token-major; quantized Linear2 SF is K-major within each M-block.
+        // Linear2 inputs always stay FP8 (A4W4 only narrows the dispatch activations).
         FP8Buffer l2_acts;
         Buffer<bf16_t> output;
     } routed{
-        .l1_acts = {next_offset, config.num_ring_rows, config.hidden},
+        .l1_acts = {next_offset, config.num_ring_rows, config.hidden, config.act_elems_per_byte},
         .topk_weights = {next_offset, config.num_full_pool_rows, kNumBufferAlignmentBytes},
         .src_metadata = {next_offset, config.num_full_pool_rows, kNumBufferAlignmentBytes},
         .l2_acts = {next_offset, config.num_ring_rows, config.intermediate_hidden},
@@ -259,6 +277,11 @@ public:
 
     // Shared Linear2 inputs; Linear1 reads original tokens
     FP8Buffer shared_l2_acts{next_offset, config.num_shared_experts > 0 ? config.num_padded_shared_rows : 0, config.shared_intermediate_hidden};
+
+    // Shared Linear1 inputs as FP8. `input.acts` holds packed FP4 under A4W4, so the caller supplies an
+    // FP8 copy of the tokens there; it has no rows where Linear1 can read `input.acts` directly.
+    FP8Buffer shared_l1_acts{
+        next_offset, config.is_fp4_act and config.num_shared_experts > 0 ? config.num_max_tokens_per_rank : 0, config.hidden};
 
     // Per token/topk: rank [31:24], block [23:0]; block 0xffffff waits for the rank, UINT32_MAX masks the route
     Buffer<uint32_t> token_dst_metadata{

@@ -61,7 +61,6 @@ from ._C import (
     aclnn_bf16_gemm_nt, aclnn_bf16_gemm_nn,
     aclnn_bf16_gemm_tn, aclnn_bf16_gemm_tt,
     # BF16 GEMMs
-    batched_syrk, batched_symm,
     bf16_gemm_nt, bf16_gemm_nn,
     bf16_gemm_tn, bf16_gemm_tt,
     m_grouped_bf16_gemm_nt_contiguous,
@@ -84,6 +83,21 @@ from ._C import (
     transform_sf_into_required_layout,
     transform_k_grouped_sf_into_required_layout,
 )
+
+# [a4w4] CANN 9.2.x lacks aclnnGemmSyrk; the C++ bindings are compiled out when the
+# header is unavailable. Keep the Python names so imports never fail.
+try:
+    from ._C import batched_syrk, batched_symm
+except ImportError:
+    def batched_syrk(*args, **kwargs):
+        raise NotImplementedError(
+            "batched_syrk requires a CANN version with aclnnGemmSyrk (>= 9.3)"
+        )
+
+    def batched_symm(*args, **kwargs):
+        raise NotImplementedError(
+            "batched_symm requires a CANN version with aclnnGemmSyrk (>= 9.3)"
+        )
 
 # Public sparse APIs live in deep_gemm: the non-paged functions are re-exported above.
 # Paged wrappers below own configuration and FIRST/REUSE state; their underscored _C
@@ -143,6 +157,7 @@ from .mega import (
     SymmBuffer,
     transform_weights_for_mega_moe,
     fp8_fp4_mega_moe,
+    fp4_fp4_mega_moe,
 )
 
 # Experimental kernels

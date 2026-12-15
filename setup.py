@@ -42,6 +42,8 @@ cxx_flags = [
 current_dir = os.path.dirname(os.path.realpath(__file__))
 sources = [ 'csrc/python_api.cpp' ]
 build_include_dirs = [
+    # [a4w4] GCC 11 host has no <format>; shim_compat must precede every include path.
+    os.path.join(current_dir, 'shim_compat'),
     f'{ASCEND_HOME}/include',
     f'{TORCH_NPU_DIR}/include',
     f'{TORCH_NPU_DIR}/include/third_party/acl/inc',

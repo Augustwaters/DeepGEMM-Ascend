@@ -61,6 +61,14 @@ static void register_apis(py::module_& m) {
         return runtime->get_deterministic_algorithms();
     });
 
+    m.def("set_mega_moe_debug_mode", [](const int value) -> void {
+        runtime->set_mega_moe_debug_mode(value);
+    }, py::arg("value"));
+
+    m.def("get_mega_moe_debug_mode", []() -> int {
+        return runtime->get_mega_moe_debug_mode();
+    });
+
     m.def("npu_sleep", [](const int64_t& sleep_cycles, const uint32_t& marker) -> void {
         const auto name = marker == 0 ? "sleep" : std::format("sleep_marker_{}", marker);
         const auto code = std::format(R"(

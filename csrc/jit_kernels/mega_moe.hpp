@@ -3,6 +3,7 @@
 #include <torch/types.h>
 
 #include <deep_gemm/layout/mega_moe.hpp>
+#include <deep_gemm/mega_moe_timer_def.hpp>
 
 #include "../jit/jit.hpp"
 
@@ -20,6 +21,10 @@ struct MegaMoEArgs {
     void* rms_weight;
     float rms_eps;
     std::optional<bool> low_latency;
+    // Optional CANN-layout-compatible timer region; nullptr selects the no-timer specialization.
+    int64_t* timer = nullptr;
+    // Debug mode 2 only: BF16 [rows, 2 * intermediate_hidden] Linear1 output before SwiGLU
+    const torch::Tensor* debug_l1_output = nullptr;
 };
 
 static void launch_mega_moe(const MegaMoEArgs& args) {
@@ -39,11 +44,26 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
         is_low_latency = num_local_experts <= mega_moe::layout::kNumCompletionMBlocks and
                          num_expected_m_blocks <= mega_moe::layout::kNumCompletionMBlocks;
     }
+
+    // Staged-verification switches compile into separate specializations; mode 0 is the production kernel
+    const int debug_mode = runtime->get_mega_moe_debug_mode();
+    const bool debug_stop_after_dispatch = debug_mode == 1, debug_dump_gmm1 = debug_mode == 2;
+    void* debug_l1_ptr = nullptr;
+    uint32_t debug_l1_num_rows = 0;
+    if (debug_dump_gmm1) {
+        DJ_HOST_ASSERT(args.debug_l1_output != nullptr and args.debug_l1_output->dim() == 2 and
+                       args.debug_l1_output->is_contiguous());
+        debug_l1_ptr = args.debug_l1_output->data_ptr();
+        debug_l1_num_rows = static_cast<uint32_t>(args.debug_l1_output->size(0));
+    }
+
+    // kIsFp4Act comes from the registered layout: it selects native FP4 x FP4 for routed Linear1
     const auto code = std::format(R"(
 #include <deep_gemm/mega_moe.hpp>
 
 static void __instantiate() {{
-    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
+    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<
+        {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
 }}
 
 )",
@@ -51,7 +71,8 @@ static void __instantiate() {{
         config.num_topk, config.hidden, config.intermediate_hidden,
         is_low_latency, workspace.num_max_progress_blocks,
         args.y.scalar_type() == torch::kFloat32 ? "float" : "bfloat16_t",
-        args.rms_weight != nullptr);
+        args.rms_weight != nullptr,
+        config.is_fp4_act, debug_stop_after_dispatch, debug_dump_gmm1, args.timer != nullptr);
     if (runtime->get_dry_run()) {
         jit->compile_without_load("mega_moe", code);
         return;
@@ -61,7 +82,7 @@ static void __instantiate() {{
     const auto stream = get_current_npu_stream();
     jit->launch(kernel, {.stream = stream, .num_blocks = kNumAICores},
                 args.y.data_ptr(), args.cumulative_local_expert_recv_stats, args.weights, args.num_tokens, args.activation_clamp,
-                args.sym_buffer, args.rms_weight, args.rms_eps);
+                args.sym_buffer, args.rms_weight, args.rms_eps, debug_l1_ptr, debug_l1_num_rows, args.timer);
 }
 
 } // namespace deep_gemm
