@@ -56,10 +56,10 @@ static void check_order(const std::vector<Task>& tasks, uint32_t blocks, uint32_
     assert(m == blocks && wave * 16 + local >= blocks * 12);
 }
 
-template <uint32_t ep, uint32_t local_experts, uint32_t topk = 16, uint32_t capacity = 4096>
+template <uint32_t ep, uint32_t local_experts, uint32_t topk = 16, uint32_t capacity = 4096, bool fp4 = true>
 static void check_ep() {
-    static constexpr Workspace base{{ep, ep * local_experts, 0, capacity, topk, 6144, 4096, true}};
-    static constexpr Workspace mix{{ep, ep * local_experts, 0, capacity, topk, 6144, 4096, true, true}};
+    static constexpr Workspace base{{ep, ep * local_experts, 0, capacity, topk, 6144, 4096, fp4}};
+    static constexpr Workspace mix{{ep, ep * local_experts, 0, capacity, topk, 6144, 4096, fp4, true}};
     static_assert(base.num_aligned_bytes == mix.num_aligned_bytes);
     static_assert(uint64_t{ep} * capacity * topk < mega_moe::layout::kCountArrivalBit);
     // Received work can be skewed independently of the source token count.
@@ -99,7 +99,13 @@ int main() {
     check_ep<8, 7, 16, 16384>();
     check_ep<128, 7>();
     check_fallback<true, true, 0, 6144, 4096>();
-    check_fallback<false, false, 0, 6144, 4096>();
+    check_ep<8, 7, 16, 1, false>();
+    check_ep<8, 7, 16, 1024, false>();
+    check_ep<8, 7, 16, 16384, false>();
+    check_ep<128, 7, 16, 1024, false>();
+    check_fallback<true, false, 0, 6144, 4096>();
+    check_fallback<false, false, 1, 6144, 4096>();
+    check_fallback<false, false, 0, 4096, 4096>();
     check_fallback<false, true, 1, 6144, 4096>();
     check_fallback<false, true, 0, 4096, 4096>();
     check_fallback<false, true, 0, 6144, 2048>();

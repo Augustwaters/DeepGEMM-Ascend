@@ -106,7 +106,8 @@ Set it to `0` or leave it unset for the original schedule. For W4A4, specify
 `mma_type='fp4xfp4'` on both the symmetric buffer and weight transform.
 Routed Linear1 uses native FP4 × FP4 and Linear2 uses FP8 × FP4.
 
-MIX applies to streaming mode (`low_latency=False`) with hidden size 6144,
+For W4A8, use `mma_type='fp8xfp4'` for the buffer and weight transform.
+Both W4A4 and W4A8 support MIX in streaming mode (`low_latency=False`) with hidden size 6144,
 intermediate size 4096, no shared experts and debug mode 0. It works with
 or without the optional timer. Other configurations keep the baseline order.
 After the first Linear2 wave, the last four cores in each 16-core domain

@@ -86,7 +86,7 @@ struct Config {
 
     // Each routed M-block occupies one Linear1 wave and 3/4 of a Linear2 wave.
     constexpr __aicore__ bool supports_mix(bool low_latency) const {
-        return is_fp4_act and not low_latency and num_shared_experts == 0 and
+        return not low_latency and num_shared_experts == 0 and
                get_num_linear1_n_blocks() == kNumAICores and get_num_linear2_n_blocks() == 3 * kNumAICores / 4;
     }
 
