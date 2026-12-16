@@ -201,9 +201,9 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
     tensor that receives the routed Linear1 output before SwiGLU; it requires
     `_C.set_mega_moe_debug_mode(2)` and is ignored otherwise.
 
-    Pass `timer` to record a CANN-layout-compatible pipeline trace: a contiguous int64 tensor of
-    `deep_gemm.mega.timer.TIMER_REGION_SLOTS` elements on the output device, kept alive until the
-    stream completes. `None` (the default) selects the no-timer kernel specialization.
+    Pass a tensor from `deep_gemm.mega.allocate_timer` on the output device and keep it alive
+    until stream completion. The default allocator produces a CANN-compatible trace. Extended
+    modes use `deep_gemm.mega.decode_timer`. Omit `timer` for the no-timer specialization.
     """
     assert sym_buffer.buffer is not None and sym_buffer.handle is not None
     if mma_type is not None:

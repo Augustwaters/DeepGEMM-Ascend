@@ -23,6 +23,8 @@ struct MegaMoEArgs {
     std::optional<bool> low_latency;
     // Optional CANN-layout-compatible timer region; nullptr selects the no-timer specialization.
     int64_t* timer = nullptr;
+    int timer_capacity = -1;  // -1 selects the original CANN-compatible layout
+    bool timer_detail = false;
     // Debug mode 2 only: BF16 [rows, 2 * intermediate_hidden] Linear1 output before SwiGLU
     const torch::Tensor* debug_l1_output = nullptr;
 };
@@ -61,7 +63,7 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
     const bool use_mix = debug_mode == 0 and config.supports_mix(is_low_latency) and
                          deep_jit::get_env<bool>("DG_MEGA_MOE_MIX");
     // kIsFp4Act comes from the registered layout: it selects native FP4 x FP4 for routed Linear1
-    const auto code = std::format(R"(
+    auto code = std::format(R"(
 #include <deep_gemm/mega_moe.hpp>
 
 static void __instantiate() {{
@@ -76,6 +78,12 @@ static void __instantiate() {{
         args.y.scalar_type() == torch::kFloat32 ? "float" : "bfloat16_t",
         args.rms_weight != nullptr,
         config.is_fp4_act, debug_stop_after_dispatch, debug_dump_gmm1, args.timer != nullptr, use_mix);
+    if (args.timer != nullptr and args.timer_capacity >= 0) {
+        // Part of the JIT cache key. Preserve the exact original source when disabled.
+        code.insert(0, std::format("#define DG_MOE_TIMER_CAPACITY {}\n", args.timer_capacity));
+        if (args.timer_detail)
+            code.insert(0, "#define DG_MOE_TIMER_DETAIL 1\n");
+    }
     if (runtime->get_dry_run()) {
         jit->compile_without_load("mega_moe", code);
         return;

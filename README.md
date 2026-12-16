@@ -124,6 +124,65 @@ c++ -std=c++20 -I deep_gemm/include tests/test_mega_moe_scheduler.cpp -o test_me
 ./test_mega_moe_scheduler
 ```
 
+#### Optional MegaMoE diagnostics
+
+Both W4A8 and W4A4 use the same timer API. Rebuild the extension after
+updating the headers. Omit `timer` for performance measurements. The
+schedule switch is independent of the timer and defaults to off.
+
+```python
+# Keep one timer per rank and per in-flight launch, on the output device.
+timer = deep_gemm.mega.allocate_timer(y.device, mode="summary")
+deep_gemm.fp8_fp4_mega_moe(y, l1_weights, l2_weights, sym_buffer,
+                           low_latency=False, timer=timer)
+torch.npu.synchronize(y.device)
+dump = deep_gemm.mega.decode_timer(timer)
+for lane in dump["lanes"]:
+    if lane["role"] == "AIC":
+        print(lane["core"], lane["dynamic"]["G2_WAIT"])
+```
+
+| Mode | Data recorded |
+| --- | --- |
+| `legacy` (default) | CANN-compatible V1 trace. Up to 512 entries per event type and lane. |
+| `summary` | V2 count, total and peak for every dynamic stage across the whole call. No per-event trace limit. |
+| `timeline` | V2 totals plus a trace. Pass `capacity=512`, 1024, 2048, 4096 or 8192 per event type and lane. |
+| `detail` | V2 summary with intrusive probes for G1/G2 L1A and L1B, ring reuse and FixPipe credits. |
+
+Use `legacy` with the existing CANN trace renderer. For either version,
+`decode_timer(timer, include_events=True)` returns available intervals as
+(start relative to lane entry, duration) pairs in microseconds. The decoder
+checks every lane. Overflow or clamped timestamps raise by default.
+With `strict=False` inspect each lane's flags. On overflow V1 loses events,
+while V2 keeps complete totals and only the first capacity entries.
+A new launch replaces the previous sample. Synchronize and snapshot before reuse.
+
+G1/G2 readiness waits cover the explicit input-ready checks. MMAD and
+activation intervals pack the sum of segments at the first segment start.
+AIV0 prologues include weight supply and may overlap other work. Native
+W4A4 Linear1 bypasses the AIV0 weight path. Detail mode fences MTE1 and
+FixPipe to make completion visible to the scalar clock. These intervals
+include synchronization overhead and can change overlap. Some probes are
+nested in other stages. Do not add their times or use them to rank kernels.
+
+For each new optimization, keep the default path and measure one switch
+at a time. Check output bits and per-expert counts on identical inputs.
+Use untimed device profiles with alternating baseline and candidate runs.
+Compare against upstream 0.1.6 (`fd5d22d`) separately from the dual-mode
+baseline (`0bb7cfc`). The upstream API requires omitting the timer keyword.
+
+```bash
+# Host-side writer/decoder tests. Use an executable TMPDIR.
+python3 tests/test_mega_moe_timer.py
+# CANN dav-3510 compiler, no device launch. Requires the pinned commit
+# locally or --reference-root pointing at its checkout.
+python3 tests/check_mega_moe_codegen.py
+```
+
+The codegen check rebuilds fixed EP8 specializations with identical paths
+and compares the linked binaries against `0bb7cfc`. It covers device code
+only. Verify host dispatch, the actual kernel symbols and latency on hardware.
+
 ## Performance
 
 Measured on Ascend 950DT (CANN 9.20) using `bench_msprof` with cold L2. Shapes and cases follow the DeepGEMM test suite and cover inference and training workloads of the DeepSeek model series; see `tests/` for reproduction.

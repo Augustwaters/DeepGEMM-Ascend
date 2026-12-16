@@ -4,4 +4,4 @@ from .inference import (
     fp8_fp4_mega_moe,
     fp4_fp4_mega_moe,
 )
-from .timer import TIMER_REGION_BYTES, TIMER_REGION_SLOTS, allocate_timer, timer_bytes
+from .timer import TIMER_REGION_BYTES, TIMER_REGION_SLOTS, allocate_timer, decode_timer, timer_bytes

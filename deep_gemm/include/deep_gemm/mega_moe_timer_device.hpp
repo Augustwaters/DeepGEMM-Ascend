@@ -21,6 +21,10 @@ class PipelineTimer {
     int64_t entry_ = 0;
     int64_t kernel_start_ = 0;
     uint32_t iter_[mega_moe_timer::kDynTypeCount]{};
+#ifdef DG_MOE_TIMER_CAPACITY
+    int64_t total_[mega_moe_timer::kDynTypeCount]{};
+    int64_t peak_[mega_moe_timer::kDynTypeCount]{};
+#endif
     bool clamped_ = false;
     bool overflow_ = false;
     bool on_ = false;
@@ -66,6 +70,21 @@ class PipelineTimer {
         const uint32_t index = static_cast<uint32_t>(type);
         if (index >= mega_moe_timer::kDynTypeCount)
             return;
+#ifdef DG_MOE_TIMER_CAPACITY
+        // Keep aggregating even after the trace fills. A zero capacity is summary-only.
+        const uint32_t occurrence = iter_[index]++;
+        total_[index] += duration;
+        if (duration > peak_[index])
+            peak_[index] = duration;
+        if constexpr (mega_moe_timer::kMaxDynamicIter != 0) {
+            if (occurrence >= mega_moe_timer::kMaxDynamicIter) {
+                overflow_ = true;
+                return;
+            }
+            write_packed_rel(mega_moe_timer::kFixedCount + index * mega_moe_timer::kMaxDynamicIter + occurrence,
+                             start_rel, duration);
+        }
+#else
         if (iter_[index] >= mega_moe_timer::kMaxDynamicIter) {
             overflow_ = true;
             return;
@@ -73,6 +92,7 @@ class PipelineTimer {
         write_packed_rel(mega_moe_timer::kFixedCount + index * mega_moe_timer::kMaxDynamicIter + iter_[index],
                          start_rel, duration);
         ++iter_[index];
+#endif
     }
 
 public:
@@ -198,6 +218,12 @@ public:
             return;
         for (uint32_t type = 0; type < mega_moe_timer::kDynTypeCount; ++type)
             write_meta(type, static_cast<int64_t>(iter_[type]));
+#ifdef DG_MOE_TIMER_CAPACITY
+        for (uint32_t type = 0; type < mega_moe_timer::kDynTypeCount; ++type) {
+            write_slot(mega_moe_timer::kStatsBase + 2 * type, total_[type]);
+            write_slot(mega_moe_timer::kStatsBase + 2 * type + 1, peak_[type]);
+        }
+#endif
         write_meta(mega_moe_timer::kMetaNumOuterWaves, int64_t{0});
         const int64_t flags = static_cast<int64_t>(role_) | (clamped_ ? int64_t{1} << 8 : 0) |
                               (overflow_ ? int64_t{1} << 9 : 0);

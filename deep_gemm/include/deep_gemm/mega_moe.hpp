@@ -69,6 +69,16 @@ constexpr uint32_t kCombinePushRetiredID = 13, kPayloadRetiredID = 14;
 constexpr PipeEvent<PIPE_V, PIPE_S> kMetadataDone{0};
 // Timer-only V drain fence: keep the activation SegEnd after the V work, as CANN's timer branch does.
 constexpr PipeEvent<PIPE_V, PIPE_S> kTimerVFence{1};
+#ifdef DG_MOE_TIMER_DETAIL
+// Fenced probes serialize the measured pipe. Drain earlier work before
+// starting the clock, then observe completion on S. Only in detail builds.
+template <pipe_t Pipe>
+__aicore__ inline void timer_drain() {
+    constexpr PipeEvent<Pipe, PIPE_S> event{0};
+    notify<Pipe, PIPE_S>(event);
+    wait<Pipe, PIPE_S>(event);
+}
+#endif
 constexpr PipeEvent<PIPE_MTE2, PIPE_V> kOffsetsFull{0};
 constexpr IntraBlockEvent<0> kMetadataFull{2};
 
@@ -700,9 +710,25 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
                 }
 
                 // Wait for L1 inputs. Native FP4 Linear1 shares A's credits for B and never touches AIV0's ring.
+#ifdef DG_MOE_TIMER_DETAIL
+                timer_drain<PIPE_MTE1>();
+                const auto l1a_begin = timer.now();
+#endif
                 wait<PIPE_MTE2, PIPE_MTE1>(kL1AFull, l1_stage_idx);
-                if (not is_shared and not kTaskIsFp4)
+#ifdef DG_MOE_TIMER_DETAIL
+                timer_drain<PIPE_MTE1>();
+                timer.mark_dyn(is_linear1 ? mega_moe_timer::kDynG1L1A : mega_moe_timer::kDynG2L1A, l1a_begin);
+#endif
+                if (not is_shared and not kTaskIsFp4) {
+#ifdef DG_MOE_TIMER_DETAIL
+                    const auto l1b_begin = timer.now();
+#endif
                     wait_intra_block<PIPE_MTE1, 0>(kL1BFull, l1b_stage_idx);
+#ifdef DG_MOE_TIMER_DETAIL
+                    timer_drain<PIPE_MTE1>();
+                    timer.mark_dyn(is_linear1 ? mega_moe_timer::kDynG1L1B : mega_moe_timer::kDynG2L1B, l1b_begin);
+#endif
+                }
                 // CANN Seg semantics: the cross-rank/L1 waits above stay outside the compute bar.
                 timer.seg_begin();
 
@@ -742,15 +768,30 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
 
                         if (n_idx == 0 and block_phase == sched::BlockPhase::kLinear2 and pool_block_idx >= kConfig.get_num_ring_blocks()) {
                             const uint32_t block_end = ceil_div(pool_block_idx - kConfig.get_num_ring_blocks() + 1, kNumCompletionMBlocks) * kNumCompletionMBlocks;
+#ifdef DG_MOE_TIMER_DETAIL
+                            const auto ring_begin = timer.now();
+#endif
                             comm::wait_for_block<kWorkspace>(buffer, rank_idx, layout::kCombineSent,
                                                              num_shared_m_blocks + block_end - 1, kNumAICores);
+#ifdef DG_MOE_TIMER_DETAIL
+                            timer.mark_dyn(mega_moe_timer::kDynRingReuse, ring_begin);
+#endif
                         }
                         // One epilogue credit covers BLOCK_N columns
                         const uint32_t fix_step_m = is_linear1 ? STORE_BLOCK_M : valid_m;
                         for (uint32_t m_idx_in_block = 0; m_idx_in_block < valid_m; m_idx_in_block += fix_step_m) {
                             const uint32_t fix_stage_idx = is_linear1 ? m_idx_in_block / STORE_BLOCK_M : num_issued_gemms % kNumEpilogueStages;
-                            if (n_idx == 0)
+                            if (n_idx == 0) {
+#ifdef DG_MOE_TIMER_DETAIL
+                                timer_drain<PIPE_FIX>();
+                                const auto fix_begin = timer.now();
+#endif
                                 wait_intra_block<PIPE_FIX, 1>(is_linear1 ? kLinear1Empty : kLinear2Empty, fix_stage_idx);
+#ifdef DG_MOE_TIMER_DETAIL
+                                timer_drain<PIPE_FIX>();
+                                timer.mark_dyn(mega_moe_timer::kDynFixCredit, fix_begin);
+#endif
+                            }
                             if (is_linear1) {
                                 copy_l0c_to_ub(ub_ptr<bfloat16_t>(STORE_BLOCK_M, BLOCK_N, ub_accum[fix_stage_idx].addr + n_idx * sizeof(bfloat16_t)), l0c_mad.offset_nz_m(m_idx_in_block),
                                                min(STORE_BLOCK_M, valid_m - m_idx_in_block), MAD_N, asc_dual_dst_mode::DUAL_DST_DISABLE, 1);
@@ -1411,6 +1452,13 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
         PipelineTimer<kTimer> timer(timer_data, 3 * core_idx);
         timer.init(mega_moe_timer::kRoleAic, kNumAICores, kNumAIVs,
                    kConfig.num_ranks, kConfig.num_experts / kConfig.num_ranks, rank_idx);
+#ifdef DG_MOE_TIMER_CAPACITY
+        if (core_idx == 0) {
+            asc_store_dev(timer_data + 16, static_cast<int64_t>(kIsFp4Act));
+            asc_store_dev(timer_data + 17, static_cast<int64_t>(kUseMix));
+            asc_store_dev(timer_data + 18, static_cast<int64_t>(kLowLatency));
+        }
+#endif
         timer.kernel_start();
         const int64_t timer_init = timer.now();
         timer.mark_fixed(mega_moe_timer::kSlotInit, timer_init);

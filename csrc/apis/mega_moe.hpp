@@ -304,14 +304,25 @@ static void fp8_fp4_mega_moe(
     }
 
     // Optional CANN-layout-compatible timer region. The caller keeps it alive until the stream completes.
+    int timer_capacity = -1;
+    bool timer_detail = false;
     if (timer.has_value()) {
         const auto& t = timer.value();
         DJ_HOST_ASSERT(t.dim() == 1 and t.scalar_type() == torch::kInt64 and
-                       t.numel() == mega_moe_timer::kTotalSlots and t.is_contiguous() and
+                       t.is_contiguous() and
                        t.device() == y.device() and
                        reinterpret_cast<uintptr_t>(t.data_ptr()) % 128 == 0,
-                       "MegaMoE timer requires an aligned contiguous int64 tensor of ",
-                       mega_moe_timer::kTotalSlots, " elements on the output device");
+                       "MegaMoE timer requires an aligned contiguous int64 vector on the output device");
+        if (t.numel() != mega_moe_timer::kTotalSlots) {
+            using mega_moe_timer::extended_slots;
+            timer_detail = t.numel() == extended_slots(0, true);
+            if (timer_detail or t.numel() == extended_slots(0, false))
+                timer_capacity = 0;
+            for (int cap = 512; cap <= 8192; cap *= 2)
+                if (t.numel() == extended_slots(cap, false))
+                    timer_capacity = cap;
+            DJ_HOST_ASSERT(timer_capacity >= 0, "Invalid MegaMoE timer size. Use deep_gemm.mega.allocate_timer");
+        }
     }
 
     launch_mega_moe({
@@ -327,6 +338,8 @@ static void fp8_fp4_mega_moe(
         .rms_eps = rms_eps.value_or(0.0f),
         .low_latency = low_latency,
         .timer = timer.has_value() ? timer->data_ptr<int64_t>() : nullptr,
+        .timer_capacity = timer_capacity,
+        .timer_detail = timer_detail,
         .debug_l1_output = debug_l1_output.has_value() ? &debug_l1_output.value() : nullptr,
     });
 }
